@@ -1,0 +1,210 @@
+name: "build greeks: launch"
+
+# Fills quote gaps and rebuilds implied volatility and greeks for the
+# requested years on a Spot c8g.16xlarge (default; overridable to on-demand),
+# assuming the OIDC deploy role configured in repository variables.
+#
+# This job applies the run stack and exits — it does NOT wait for the
+# instance to finish. The instance uploads its log every two minutes and
+# self-terminates on completion (on schedule via the watchdog, or earlier on
+# a clean exit). A Spot reclamation is a third, no-longer-fatal way the
+# instance can go away: the design (spec section 5, revised 2026-09-12)
+# uploads output as it is produced and takes a checkpoint on the two-minute
+# interruption notice, so a reclaimed run has already published everything
+# it computed and can be resumed by firing this workflow again with the
+# same years. Fire the "build greeks: destroy" workflow by hand once a run
+# is done (or once you've decided to abandon it) to reconcile Terraform
+# state and remove whatever the instance did not already tear down itself.
+on:
+  workflow_dispatch:
+    inputs:
+      years:
+        description: Comma-separated years, 2022 or newer
+        required: true
+        default: "2022,2023,2024,2025,2026"
+      instance_type:
+        description: EC2 instance type
+        required: true
+        default: c8g.16xlarge
+      market:
+        description: >-
+          Purchase model: spot (default) is reclaimable with a two-minute
+          notice but resumable from its own checkpoint, and roughly 3.5x
+          cheaper; ondemand is never reclaimed but costs roughly 3.5x MORE —
+          pick it only when Spot capacity is unavailable in the region.
+        required: true
+        default: spot
+      watchdog_hours:
+        description: >-
+          Hard stop in hours. The instance uploads its log and
+          self-terminates when this elapses, whether or not the run has
+          finished. This is the only automatic ceiling on run time now that
+          the job no longer waits, so it is always required and always
+          honored.
+        required: true
+        default: "12"
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: buildgreeks-run
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION || 'eu-central-1' }}
+  OPS_BUCKET: ${{ vars.OPS_BUCKET }}
+  DATA_BUCKET_VAR: ${{ vars.DATA_BUCKET }}
+  TF_IN_AUTOMATION: "true"
+
+jobs:
+  launch:
+    runs-on: ubuntu-latest
+    # This job only builds, applies, and exits; it never waits on the run,
+    # so it finishes in minutes and needs none of the old multi-hour
+    # allowance.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Test
+        run: go test ./...
+
+      - name: Build for arm64
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o buildgreeks ./cmd/buildgreeks
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.15.8
+          terraform_wrapper: false
+
+      - name: Apply core (IAM, SG)
+        working-directory: terraform/core
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=$OPS_BUCKET" \
+            -backend-config="key=tfstate/buildgreeks/core.tfstate" \
+            -backend-config="region=$AWS_REGION" \
+            -backend-config="use_lockfile=true"
+          terraform apply -input=false -auto-approve \
+            -var "data_bucket=$DATA_BUCKET_VAR"
+          echo "DATA_BUCKET=$(terraform output -raw data_bucket)" >> "$GITHUB_ENV"
+
+      - name: Upload the binary
+        run: aws s3 cp buildgreeks "s3://$DATA_BUCKET/daily_greeks_v2/_jobs/code/buildgreeks"
+
+      - name: Launch
+        id: launch
+        working-directory: terraform/run
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=$OPS_BUCKET" \
+            -backend-config="key=tfstate/buildgreeks/run.tfstate" \
+            -backend-config="region=$AWS_REGION" \
+            -backend-config="use_lockfile=true"
+          terraform apply -input=false -auto-approve \
+            -var "ops_bucket=$OPS_BUCKET" \
+            -var "instance_type=${{ inputs.instance_type }}" \
+            -var "market=${{ inputs.market }}" \
+            -var "years=${{ inputs.years }}" \
+            -var "watchdog_hours=${{ inputs.watchdog_hours }}"
+          echo "job_prefix=$(terraform output -raw job_prefix)" >> "$GITHUB_OUTPUT"
+          echo "instance_id=$(terraform output -raw instance_id)" >> "$GITHUB_OUTPUT"
+
+      - name: Summarize cost and how to stop it
+        run: |
+          INSTANCE_TYPE="${{ inputs.instance_type }}"
+          MARKET="${{ inputs.market }}"
+          INSTANCE_ID="${{ steps.launch.outputs.instance_id }}"
+          JOB="${{ steps.launch.outputs.job_prefix }}"
+          WATCHDOG_HOURS="${{ inputs.watchdog_hours }}"
+
+          # Spot $/hour, eu-central-1, seven-day median, design spec section
+          # 0.7, measured 2026-09-11. Known rates only — do not guess a
+          # figure for a type not listed here.
+          case "$INSTANCE_TYPE" in
+            c8g.16xlarge) SPOT_RATE="0.8273" ;;
+            c7g.16xlarge) SPOT_RATE="0.9066" ;;
+            *)            SPOT_RATE="" ;;
+          esac
+
+          # On-demand $/hour, eu-central-1, Linux, shared tenancy, from the
+          # AWS Pricing API, measured 2026-09-12. Kept as the labelled
+          # alternative purchase model — instance type and market can both
+          # still be overridden on this workflow. Keep this table in step
+          # with terraform/run/variables.tf's instance_type default, and
+          # re-measure (and update this comment's date) if the figures may
+          # have gone stale.
+          case "$INSTANCE_TYPE" in
+            c8g.16xlarge) ONDEMAND_RATE="2.9024" ;;
+            c7g.16xlarge) ONDEMAND_RATE="2.6384" ;;
+            c8g.12xlarge) ONDEMAND_RATE="2.1768" ;;
+            c8g.8xlarge)  ONDEMAND_RATE="1.4512" ;;
+            c8g.24xlarge) ONDEMAND_RATE="4.3536" ;;
+            *)            ONDEMAND_RATE="" ;;
+          esac
+
+          if [ "$MARKET" = "spot" ]; then RATE="$SPOT_RATE"; else RATE="$ONDEMAND_RATE"; fi
+
+          if [ -n "$RATE" ]; then
+            RATE_DISPLAY="\$$RATE/h ($MARKET)"
+            CEILING=$(awk -v r="$RATE" -v h="$WATCHDOG_HOURS" 'BEGIN{printf "%.2f", r*h}')
+            CEILING_DISPLAY="\$$CEILING (= \$$RATE/h × ${WATCHDOG_HOURS}h watchdog) — the most this run can bill before the hard stop fires"
+          else
+            RATE_DISPLAY="unknown — add $INSTANCE_TYPE to the $MARKET lookup table in this step before relying on this figure."
+            CEILING_DISPLAY="unknown — rate for $INSTANCE_TYPE/$MARKET is not in the lookup tables above."
+          fi
+
+          if [ "$MARKET" = "spot" ]; then
+            if [ -n "$ONDEMAND_RATE" ]; then ALT="\$$ONDEMAND_RATE/h on-demand (pass market: ondemand to use it)"; else ALT="on-demand rate unknown for $INSTANCE_TYPE"; fi
+          else
+            if [ -n "$SPOT_RATE" ]; then ALT="\$$SPOT_RATE/h spot, the default (pass market: spot to use it)"; else ALT="spot rate unmeasured for $INSTANCE_TYPE"; fi
+          fi
+
+          {
+            echo "### buildgreeks run launched — billing $MARKET"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Instance id | \`$INSTANCE_ID\` |"
+            echo "| Instance type | \`$INSTANCE_TYPE\` |"
+            echo "| Purchase model | \`$MARKET\` |"
+            echo "| Rate | $RATE_DISPLAY |"
+            echo "| Alternative purchase model | $ALT |"
+            echo "| Watchdog-implied cost ceiling | $CEILING_DISPLAY |"
+            echo "| Log | \`$JOB/logs/current.log\` (refreshed every 2 minutes; \`$JOB/logs/done\` appears on completion) |"
+            echo "| Watchdog | ${WATCHDOG_HOURS} hours (hard self-terminate if the run has not already finished) |"
+            echo
+            if [ "$MARKET" = "spot" ]; then
+              echo "**This is Spot capacity: AWS can reclaim it with a two-minute notice.**"
+              echo "That is no longer a loss of work — the instance checkpoints on that notice"
+              echo "and has already published every part it closed, so a reclaimed run resumes"
+              echo "cleanly. If the instance disappears before \`$JOB/logs/done\` shows up, that"
+              echo "is what happened: fire this workflow again with the same \`years\` to pick"
+              echo "those years back up from their checkpoints rather than recomputing them."
+            else
+              echo "**This instance does not stop itself except via the watchdog or its own"
+              echo "completion.** On-demand capacity is not reclaimed the way Spot is, so"
+              echo "nothing but the watchdog above bounds what it costs if left alone."
+            fi
+            echo
+            echo "When the run is done (or you want to abandon it), fire the teardown by hand:"
+            echo
+            echo '```'
+            echo "gh workflow run buildgreeks-destroy.yml"
+            echo '```'
+            echo
+            echo "(or: Actions -> \"build greeks: destroy\" -> Run workflow). That reconciles"
+            echo "Terraform state and removes anything the instance did not already tear down"
+            echo "itself — the normal case, since it self-terminates on completion."
+          } >> "$GITHUB_STEP_SUMMARY"

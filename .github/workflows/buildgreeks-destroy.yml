@@ -1,0 +1,77 @@
+name: "build greeks: destroy"
+
+# Tears down the ephemeral buildgreeks run stack (terraform/run): the
+# instance, if it hasn't already self-terminated, and anything else the run
+# created. Fire this by hand once a run launched by "build greeks: launch"
+# is done, or to abandon one early.
+#
+# The instance self-terminates on completion or when its watchdog elapses,
+# so on a normal run this destroy finds nothing left running and just
+# reconciles Terraform state — it must succeed cleanly in that case.
+on:
+  workflow_dispatch:
+    inputs:
+      years:
+        description: >-
+          Should match the values used to launch the run, but a mismatch is
+          harmless: destroy is unconditional and removes the run stack
+          regardless of these values (defaults match the launch workflow's
+          defaults).
+        required: true
+        default: "2022,2023,2024,2025,2026"
+      instance_type:
+        description: >-
+          EC2 instance type used to launch the run. A mismatch is harmless;
+          see years above.
+        required: true
+        default: c8g.16xlarge
+      watchdog_hours:
+        description: >-
+          Watchdog value used to launch the run. A mismatch is harmless; see
+          years above.
+        required: true
+        default: "12"
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: buildgreeks-run
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION || 'eu-central-1' }}
+  OPS_BUCKET: ${{ vars.OPS_BUCKET }}
+  TF_IN_AUTOMATION: "true"
+
+jobs:
+  destroy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.15.8
+          terraform_wrapper: false
+
+      - name: Destroy the run stack
+        working-directory: terraform/run
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=$OPS_BUCKET" \
+            -backend-config="key=tfstate/buildgreeks/run.tfstate" \
+            -backend-config="region=$AWS_REGION" \
+            -backend-config="use_lockfile=true"
+          terraform destroy -input=false -auto-approve \
+            -var "ops_bucket=$OPS_BUCKET" \
+            -var "instance_type=${{ inputs.instance_type }}" \
+            -var "years=${{ inputs.years }}" \
+            -var "watchdog_hours=${{ inputs.watchdog_hours }}"
